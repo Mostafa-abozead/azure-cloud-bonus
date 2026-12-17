@@ -1,0 +1,25 @@
+# Copy this file to terraform.tfvars and fill in your own values.
+# Do not commit terraform.tfvars, state files, private keys, SAS tokens, or
+# subscription-specific identifiers.
+
+location     = "denmarkeast"
+name_prefix  = "cloudvault"
+admin_username = "azureuser"
+
+# Required: your SSH public key (for example, the contents of ~/.ssh/id_rsa.pub).
+# You can also pass it as TF_VAR_ssh_public_key instead of storing it in a file.
+# ssh_public_key = "ssh-rsa AAAA... you@example"
+
+# Required: restrict SSH and CloudVault to your workstation's current public IP.
+# Find it with: curl -fsS https://ifconfig.me
+# Use a /32 such as "203.0.113.10/32"; 0.0.0.0/0 is rejected by validation.
+# ssh_allowed_cidr = "203.0.113.10/32"
+# app_allowed_cidr = "203.0.113.10/32"
+
+# Optional overrides (defaults match the documented design).
+# vnet_address_space     = "10.20.0.0/16"
+# public_subnet_prefix   = "10.20.1.0/24"
+# private_subnet_prefix  = "10.20.2.0/24"
+# vm_size                = "Standard_B1ms"
+# data_disk_size_gb      = 32
+# storage_replication_type = "LRS"

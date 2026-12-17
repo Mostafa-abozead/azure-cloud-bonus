@@ -1,0 +1,27 @@
+# Version control and editor files
+.git
+.gitignore
+.idea/
+.vscode/
+*.swp
+
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# Local secrets and runtime data
+.env
+.env.*
+data/
+*.log
+
+# Files not needed inside the image
+.dockerignore
+Dockerfile
+compose.yaml
+README.md

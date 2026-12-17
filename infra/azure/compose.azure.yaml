@@ -1,0 +1,31 @@
+# Azure VM Compose file for CloudVault.
+# It reuses the existing Dockerfile and application code, but mounts the
+# persistent Azure Managed Disk at /data instead of using the local named volume
+# from the repository's compose.yaml.
+services:
+  cloudvault:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: cloudvault:local
+    container_name: cloudvault
+    ports:
+      - "8080:8080"
+    environment:
+      DATA_DIR: /data
+      HOST: 0.0.0.0
+      PORT: "8080"
+      MAX_UPLOAD_MB: "32"
+    volumes:
+      - /data:/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s

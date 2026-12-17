@@ -1,0 +1,67 @@
+#cloud-config
+package_update: true
+package_upgrade: false
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+
+write_files:
+  - path: /usr/local/sbin/cloudvault-bootstrap.sh
+    permissions: "0755"
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      exec > >(tee -a /var/log/cloudvault-bootstrap.log) 2>&1
+
+      DISK="/dev/disk/azure/scsi1/lun${data_disk_lun}"
+
+      for _ in $(seq 1 90); do
+        if [ -b "$DISK" ]; then
+          break
+        fi
+        sleep 2
+      done
+
+      if [ ! -b "$DISK" ]; then
+        echo "ERROR: data disk $DISK was not found" >&2
+        exit 1
+      fi
+
+      if ! blkid "$DISK" >/dev/null 2>&1; then
+        mkfs.ext4 -F -L cloudvault-data "$DISK"
+      fi
+
+      mkdir -p /data
+      UUID="$(blkid -s UUID -o value "$DISK")"
+
+      if ! grep -q "UUID=$UUID" /etc/fstab; then
+        echo "UUID=$UUID /data ext4 defaults,nofail 0 2" >> /etc/fstab
+      fi
+
+      mountpoint -q /data || mount /data
+
+      # The CloudVault container runs as UID/GID 10001 (see Dockerfile).
+      chown 10001:10001 /data
+      chmod 0750 /data
+
+      # Install Docker Engine and the Compose plugin from Docker's apt repository.
+      install -m 0755 -d /etc/apt/keyrings
+      curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+      chmod a+r /etc/apt/keyrings/docker.asc
+
+      . /etc/os-release
+      echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+
+      apt-get update -y
+      DEBIAN_FRONTEND=noninteractive apt-get install -y \
+        docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+      systemctl enable --now docker
+      usermod -aG docker ${admin_username}
+
+      echo "CloudVault bootstrap complete: $(date -u +%FT%TZ)" > /var/log/cloudvault-bootstrap.done
+
+runcmd:
+  - [ bash, /usr/local/sbin/cloudvault-bootstrap.sh ]
