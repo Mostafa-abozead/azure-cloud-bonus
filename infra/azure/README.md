@@ -1,29 +1,41 @@
 # CloudVault on Azure — deployment configuration (CSE363 bonus)
 
-This directory contains the complete, unapplied Terraform design for running the
-existing CloudVault Docker application on Azure for the CSE363 Azure Cloud
-Computing bonus. It reuses the CloudVault application and Dockerfile unchanged.
+This directory contains the Terraform, cloud-init, and Azure Compose
+configuration used to deploy the existing CloudVault Docker application on
+Microsoft Azure for the CSE363 Azure Cloud Computing bonus. The deployment was
+applied and verified in `cloudvault-rg` in `denmarkeast` (initial deployment
+2026-12-17; post-deployment QA and remediation 2026-12-18). The application
+source (`app.py`, `templates/index.html`) is unchanged; the Dockerfile received
+one runtime fix (`--no-control-socket` for Gunicorn 27) and a unit test suite
+was added under `tests/`.
 
-> **Nothing in this directory has been deployed.** Discovery was read-only. No
-> `terraform plan`, `terraform apply`, provider registration, resource creation,
-> or SAS token generation was performed. `terraform validate` was run offline.
-> No subscription ID, credential, private key, SAS token, or secret is stored in
-> these files. `terraform.tfvars` is intentionally absent from this repository.
+> **Current status (2026-12-18).** Live infrastructure exists and matches
+> Terraform: `terraform plan` reports no changes. Admin-only NSG and storage
+> firewall CIDRs were rotated to the current administrator `/32`; the recovered
+> drill disk was detached (preserved, not deleted) after QA detected duplicate
+> filesystem UUID ambiguity on reboot, and `/data` is mounted from the original
+> data disk at LUN 10. No subscription ID, credential, private key, SAS token,
+> or secret is stored in these files. `terraform.tfvars`, `terraform.tfstate*`,
+> and `.terraform/` are local-only and git-ignored; never submit or share them.
+> See `PROJECT_STATUS.md`, `report/submission-checklist.md`,
+> `report/evidence-index.md`, and `demo/DEMO_RUN_SHEET.md` for current status.
 
 ## 1. Discovered Azure environment and design decisions
 
-Read-only discovery on 2026-12-17 with Azure CLI `2.94.1` found:
+The discovery below was performed read-only before provisioning on 2026-12-17
+with Azure CLI `2.94.1`; resolution status of the pre-deployment constraints is
+recorded in section 9.
 
-| Item | Finding | Design consequence |
+| Item | Pre-deployment finding | Design consequence |
 | --- | --- | --- |
-| Subscription | `Azure for Students`, state `Enabled`, default | All resources go into one new resource group; cleanup is a single `terraform destroy` after removing CLI-created demo resources. |
-| Signed-in identity | User with `Owner` at subscription scope | Enough to register providers, create resources, and create RBAC assignments. Owner is broader than least privilege; see blockers. |
-| Resource providers | `Microsoft.Compute`, `Microsoft.Network`, `Microsoft.Storage` are `NotRegistered`; `Microsoft.Authorization` and `Microsoft.Resources` are `Registered` | Register the three providers once before `terraform apply` (commands in section 7). Terraform provider auto-registration is deliberately disabled so a plan cannot mutate provider state. |
+| Subscription | `Azure for Students`, state `Enabled`, default | All resources go into one resource group; cleanup is a single `terraform destroy` after removing CLI-created demo resources. |
+| Signed-in identity | User with `Owner` at subscription scope | Enough to register providers, create resources, and create RBAC assignments. Owner is broader than least privilege; see section 9. |
+| Resource providers | `Microsoft.Compute`, `Microsoft.Network`, `Microsoft.Storage` were `NotRegistered` before deployment | Registered once before `terraform apply` (commands in section 7.1); Terraform provider auto-registration is deliberately disabled. |
 | Region policy | Policy assignment `sys.regionrestriction` ("Allowed resource deployment regions", enforcement `Default`) allows only `switzerlandnorth`, `denmarkeast`, `norwayeast`, `uaenorth`, `belgiumcentral` | `location` defaults to `denmarkeast` and variable validation accepts only these five names. |
 | VM SKUs | `az vm list-skus` in the allowed regions found `Standard_B1ms` (1 vCPU, 2 GiB, max 2 data disks, PremiumIO capable, unzoned, no restrictions) listed in `denmarkeast`; the other allowed regions did not list B1ms as available | **Region: Denmark East (`denmarkeast`)**. **VM: `Standard_B1ms`** — smallest practical B-series size for Ubuntu + Docker + Gunicorn (2 workers × 4 threads). B1s/B1ls have 1 GiB/0.5 GiB, too tight for building and running the image. |
 | OS image | Canonical Ubuntu 24.04 LTS `ubuntu-24_04-lts` / `server`, x64, latest listed in Denmark East was `24.04.202612110` | Pin `Canonical` / `ubuntu-24_04-lts` / `server` / `24.04.202612110`, Gen2-compatible x64. |
-| Compute quota | `az vm list-usage --location denmarkeast` returned `[]` because Compute is not registered | **Quota unknown — blocker/check before apply** (section 9). |
-| Existing resources | No resource groups and no CloudVault containers/volumes were present | No existing workload is touched. |
+| Compute quota | Before provider registration `az vm list-usage --location denmarkeast` returned `[]` | Quota was verified after registration before apply; one `Standard_B1ms` VM fit within the regional and BS-family limits. |
+| Existing resources | No resource groups existed before deployment | The resource group and all resources were created by this Terraform configuration. |
 
 ### Chosen network and storage parameters
 
@@ -146,7 +158,8 @@ Limitations (intentional for this assignment; do not expand scope without approv
 - The private subnet is created and protected but intentionally hosts no resource to avoid extra cost.
 - The configured storage firewall allows the admin CIDR and VM public IP; `public_network_access` remains `Enabled` with default Deny as a selected-networks firewall. A private-endpoint-only design would require private DNS and private connectivity from the admin workstation (for example VPN/Bastion) and is out of scope.
 - The signed-in user already has subscription `Owner`; Terraform does not and cannot reduce that existing assignment. See section 9.
-- Snapshots and CLI-created recovery disks are billed separately and, for CLI-created resources, are outside Terraform state. Delete them before `terraform destroy`.
+- Snapshots and CLI-created recovery disks are billed separately and, for CLI-created resources, are outside Terraform state. `cloudvault-data-snap-20261217181020` (post-upload snapshot) and `cloudvault-data-recovered` (restored disk) were created during the recovery drill and are retained for evidence. The recovered disk was detached on 2026-12-18 after QA found it shared the original disk's filesystem UUID and could be mounted as `/data` on reboot; detaching avoided that ambiguity without deleting the disk. Delete the CLI-created snapshot/disk separately only with explicit approval before `terraform destroy`.
+- If the administrator's public IP changes, update both NSG rules (`AllowSshFromAdminCidr`, `AllowCloudVaultFromAdminCidr`) and the storage firewall admin IP rule to the new `/32` (or bare IPv4), then run `terraform plan` with updated `TF_VAR_ssh_allowed_cidr`/`TF_VAR_app_allowed_cidr` and `terraform apply -refresh-only` (or a normal apply if the plan shows only intended in-place changes). Never widen the rules to `0.0.0.0/0`.
 
 ## 6. Cost estimates (short demonstration, USD)
 
@@ -171,15 +184,17 @@ Cost uncertainties and cautions:
 - `E4 LRS Disk Mount` is a separate Retail API meter effective 2026-01-01 and is included conservatively for both disks; check whether it applies to your offer.
 - Snapshot costs depend on used data, snapshot SKU/incremental settings, and how long the snapshot is retained. A post-upload snapshot of a nearly empty 32 GiB disk will be much less than the worst-case full-disk figures.
 - VM compute charges stop when the VM is deallocated, but disks, the static Standard public IP, snapshots, and stored blobs continue to bill until deleted. Use `terraform destroy` and delete CLI-created snapshots/disks after capturing evidence.
-- The subscription is Azure for Students; applicable credit/offer prices may differ. No cost was incurred during read-only discovery, but deployment will consume credit/quota.
+- The subscription is Azure for Students; applicable credit/offer prices may differ. No cost was incurred during read-only discovery; the actual deployment consumes Azure for Students credit/quota.
+- The retained but **unattached** recovered disk `cloudvault-data-recovered` is not included in the monthly total above. If kept, it adds approximately another E4 disk charge (about `$2.74/month` by the same estimate). Snapshots also continue to bill until deleted with explicit approval.
 
-## 7. Exact deployment commands (for later execution — not run yet)
+## 7. Deployment and operations runbook (applied; retained for reproducibility)
 
-These commands are written for execution from this project on Linux with Azure CLI
-logged in. Run only after reviewing and approving section 13. They are not run by
-this task.
+These commands were executed from this project on Linux with the Azure CLI
+logged in during the 2026-12-17 deployment and the 2026-12-18 QA remediation.
+They are retained for reproducibility and future operations. Destructive
+cleanup in section 7.8 has **not** been run and requires explicit approval.
 
-### 7.1 Preflight and one-time provider registration (mutating subscription metadata)
+### 7.1 Preflight and one-time provider registration (completed during deployment)
 
 ```bash
 az account show --query "{name:name,state:state,isDefault:isDefault,user:user.name}" -o table
@@ -309,7 +324,9 @@ ssh "$ADMIN_USER@$VM_IP" 'for i in $(seq 1 60); do [ -b /dev/disk/azure/scsi1/lu
 az vm disk detach -g "$RG" --vm-name "$VM_NAME" --name "$RECOVER_DISK"
 ```
 
-This demonstrates a non-destructive recovery: the recovered disk is attached at LUN 11 (the B1ms supports two data disks), mounted read-only, and compared with `/data`, then detached. The CLI-created `$RECOVER_DISK` and `$SNAP` are not Terraform-managed; delete them in cleanup.
+This demonstrates a non-destructive recovery: the recovered disk is attached at LUN 11 (the B1ms supports two data disks), mounted read-only, and compared with `/data`, then detached. The CLI-created `$RECOVER_DISK` and `$SNAP` are not Terraform-managed; delete them in cleanup only with explicit approval.
+
+**Important post-recovery check (learned during 2026-12-18 QA).** Because the snapshot clone has the same ext4 filesystem UUID as the original data disk, leaving it attached can let `/etc/fstab` mount the recovered clone as `/data` after a VM reboot. Always detach the recovered disk at the end of the drill, verify `lsblk`/`/dev/disk/azure/scsi1/` shows only LUN 10, and confirm `findmnt /data` points to the LUN 10 device. The retained recovered disk is currently `Unattached` and `/data` is on the original LUN 10 disk.
 
 ### 7.6 Azure CLI operation — Storage: upload/download with Entra ID and secure user-delegation SAS
 
@@ -388,27 +405,72 @@ If `$RECOVER_DISK` is still attached for any reason, run
 If any other non-Terraform resources were created in `$RG`, delete them first;
 the provider's resource-group deletion guard will otherwise block `terraform destroy`.
 
-## 8. Validation performed for this preparation task
+**Current cleanup state (2026-12-18):** cleanup has not been performed because
+the environment is being retained for assessment and the safety rules prohibit
+deleting existing resources without explicit approval. The CLI-created snapshot
+`cloudvault-data-snap-20261217181020` and recovered disk
+`cloudvault-data-recovered` still exist; the recovered disk is `Unattached`.
 
-- `terraform fmt -recursive` and `terraform validate` using Terraform `1.17.3` with provider `hashicorp/azurerm` `5.16.0` (offline validation; see final task report for actual command result).
-- Python/shell checks of `cloud-init.yaml.tftpl` and `compose.azure.yaml` syntax (no Azure calls).
-- No `terraform plan`, `terraform apply`, provider registration, resource creation, `az snapshot create`, blob upload, or SAS generation was executed.
-- Existing CloudVault application files were not modified; all new files are under `infra/azure/`.
+## 8. Deployment verification and QA results (2026-12-17 / 2026-12-18)
 
-## 9. Quotas, permissions, region blockers, and uncertainties
+- Terraform `1.17.3`, providers `azurerm 5.16.0`, `random 3.9.1`, `time 0.14.2`:
+  `terraform fmt -check -recursive` and `terraform validate` passed; after
+  refreshing state with the rotated admin `/32`, `terraform plan
+  -detailed-exitcode` returned no changes (exit code 0) and no
+  creates/replacements/deletes.
+- Application unit tests: 13 tests passed via
+  `python -m unittest discover -s tests -v` (upload/download roundtrip,
+  filename sanitisation/path-traversal rejection, empty/missing/oversized
+  uploads, symlink escape, JSON 404s, health).
+- Docker: local `docker build` of the updated Dockerfile succeeded; local
+  Compose deployment with an isolated project started healthy, passed upload/
+  download roundtrip, and showed no Gunicorn control-socket error. The updated
+  Dockerfile was synced to the VM and the `cloudvault:local` image rebuilt.
+- Live VM: Ubuntu 24.04.5 LTS, kernel `7.0.0-1020-azure`; Docker and cloud-init
+  active/done; container `cloudvault` is `running`/`healthy`; Gunicorn
+  `27.0.1` with 2 workers runs as UID `10001`; `ss` shows TCP/8080 and TCP/22
+  listening; host UFW inactive (Azure NSG is the enforced network control).
+- Live application through the Azure public IP on TCP/8080 (from the allowed
+  admin `/32`): `GET /health` returned HTTP 200 `{"status":"ok"}`; root returned
+  HTTP 200; upload returned HTTP 303; download returned HTTP 200 with matching
+  SHA256; an uploaded synthetic file persisted across a container restart and
+  was visible on `/data`; `cv-demo.txt` (43 bytes, SHA256
+  `a1fa4e11...c63c52`) remained present.
+- Managed disk: `/data` is mounted ext4 from the original LUN 10 Managed Disk
+  (`/dev/sda` via `/dev/disk/azure/scsi1/lun10`), with fstab UUID entry; the
+  recovered disk is detached and preserved. Snapshot
+  `cloudvault-data-snap-20261217181020` is `Succeeded`.
+- Storage: private container `cloudvault-blobs` (`publicAccess: null`), shared
+  key disabled, public blob access disabled, firewall default Deny with only
+  the VM public IP, current admin `/32`, and the public subnet's service
+  endpoint; Entra ID download of `cv-demo.txt` matched the Managed Disk file
+  byte-for-byte. The previously captured user-delegation SAS evidence remains
+  valid and no new SAS was generated unnecessarily.
+- RBAC: deployer has `Storage Blob Data Contributor` scoped to the storage
+  account; VM system-assigned managed identity has the same role scoped only to
+  the `cloudvault-blobs` container. No account keys are enabled.
+- Bugs fixed during QA: stale NSG/storage-firewall admin CIDR blocking access;
+  recovered-disk UUID conflict after reboot; Gunicorn control-socket permission
+  error (`--no-control-socket`); stale documentation. See `PROJECT_STATUS.md`
+  and `report/evidence-index.md` for details.
 
-1. **Resource providers are not registered.** `Microsoft.Compute`, `Microsoft.Network`, and `Microsoft.Storage` are `NotRegistered`. `terraform apply` will fail until they are registered. The current Owner assignment can register them, but registration is a subscription change and requires approval.
-2. **Compute quota is unknown.** Because Compute is unregistered, `az vm list-usage --location denmarkeast` returns `[]`. Azure for Students may have a low/zero regional vCPU or `standardBSFamily` limit. Check after registration; request an increase if needed. Also confirm the VM SKU is permitted for the subscription (list-skus showed no restrictions, but quota still applies).
-3. **Region policy limits choices.** Only `switzerlandnorth`, `denmarkeast`, `norwayeast`, `uaenorth`, `belgiumcentral` are allowed. `denmarkeast` is selected because it is the only allowed region where `az vm list-skus` listed `Standard_B1ms` with no restrictions. Changing region requires re-checking SKU/image availability and quotas; the provider validation only allows the five policy-approved names.
-4. **VM price uncertainty.** Azure Retail Prices API did not return B-series prices for Denmark East. The estimate uses nearby-region B1ms Linux prices. Verify actual Denmark East price in the portal/calculator before approving spend.
-5. **Image pin.** The pinned Ubuntu image version `24.04.202612110` was the latest `ubuntu-24_04-lts/server` x64 version listed in Denmark East on 2026-12-17. `az vm image show --version latest` failed with `InvalidParameter`, so pinning came from `az vm image list --all`. If deployment happens later and the version is unavailable, update `vm_image_version` after re-listing images.
-6. **Existing Owner assignment.** The deploying user is Owner at subscription scope. Least privilege for ongoing operations is only partially achieved because this existing assignment is broader than needed and is outside Terraform. For a real deployment, use a scoped deployer identity (for example Contributor + User Access Administrator on the target RG) and keep day-to-day access to the blob roles created here.
-7. **RBAC propagation.** Terraform waits 60 seconds after creating the deployer's `Storage Blob Data Contributor` assignment before creating the container via Entra ID. If Azure RBAC propagation is slower, the container creation can fail with `403`; wait and re-run `terraform apply`. Creating the role assignment requires Owner/User Access Administrator permissions at the storage account scope.
-8. **Provider registration and name check API behavior.** `az storage account check-name` returned `SubscriptionNotFound` while Storage was unregistered; a globally unique name will still be verified by Azure at apply. `random_string` suffix reduces collision risk. Re-run apply if a rare name collision occurs.
-9. **No remote Terraform backend.** State is local (`terraform.tfstate`), git-ignored. It contains resource metadata and the cloud-init/public key/template data, but no private key or SAS token. For team use, move state to an approved encrypted backend; that adds bootstrap resources outside this assignment.
-10. **Outbound internet during provisioning.** Cloud-init pulls Docker packages from Docker's apt repository and the Dockerfile pulls `python:3.12.16-slim` plus Python packages. NSG default outbound allows this; if outbound access is restricted or Docker Hub is unavailable, provisioning fails. No NAT Gateway or proxy is added to keep cost/scope down.
-11. **Not tested live.** Per safety constraints, no resources exist and no in-VM/in-container test was run. Live persistence, recovery, SAS, and NSG tests must be performed only after approval.
-12. **Demo application security.** CloudVault has no authentication or TLS. Keep `app_allowed_cidr` restricted to the admin IP; do not put credentials or private data in the demo uploads. Removing the NSG restriction would expose unauthenticated file upload/download to the internet.
+## 9. Resolved constraints, current limitations, and operational notes
+
+1. **Resource providers (resolved).** `Microsoft.Compute`, `Microsoft.Network`, and `Microsoft.Storage` were registered before apply and all managed resources report successful provisioning.
+2. **Compute quota (resolved).** Quota was verified after registration; one `Standard_B1ms` VM is deployed and running.
+3. **Region policy.** Only `switzerlandnorth`, `denmarkeast`, `norwayeast`, `uaenorth`, `belgiumcentral` are allowed; `denmarkeast` is used because it listed `Standard_B1ms` with no restrictions.
+4. **VM price uncertainty.** Azure Retail Prices API did not return B-series prices for Denmark East; estimates use nearby-region B1ms Linux prices. Actual billed spend was not measured; use the portal/calculator or consumption API for exact cost.
+5. **Image pin.** Ubuntu image `24.04.202612110` remains deployed. If redeploying later and the pinned version is unavailable, update `vm_image_version` after re-listing images.
+6. **Existing Owner assignment.** The deploying user has subscription-scope `Owner`, which is broader than least privilege and pre-existed this project. The project-created roles are storage-account-scoped (deployer) and container-scoped (VM identity). For production, use a scoped deployer identity.
+7. **RBAC propagation.** The configuration waits 60 seconds after creating the deployer role before creating the container via Entra ID; re-run apply if propagation is slow.
+8. **Provider name check API behavior.** `az storage account check-name` returned `SubscriptionNotFound` while Storage was unregistered; deployment succeeded with the random suffix.
+9. **No remote Terraform backend.** State is local (`terraform.tfstate`), git-ignored. It contains resource metadata and cloud-init/public key template data, but no private key or SAS token. Never submit or share state files; use an approved encrypted remote backend for team use.
+10. **Outbound internet.** Cloud-init installed Docker from Docker's apt repository and the image pulled `python:3.12.16-slim` and Python packages from Docker Hub/PyPI; VM outbound is allowed by default NSG rules. No NAT Gateway or proxy is deployed.
+11. **Live verification status.** The deployment, persistence, recovery, blob access, RBAC, and external website path have been tested live; see section 8 and `PROJECT_STATUS.md`. The 5–8 minute final demo video remains a manual deliverable (existing `demo/2026-12-17 21-16-04.mkv` is 2:47, below the required length; use `demo/DEMO_RUN_SHEET.md`).
+12. **Demo application security.** CloudVault has no authentication or TLS. Keep `app_allowed_cidr` restricted to the admin `/32`; do not upload credentials or private data. Removing the NSG restriction would expose unauthenticated file upload/download to the internet.
+13. **Admin IP rotation.** The NSG and storage firewall allow the current administrator `/32`; if this changes, update both (Terraform variables/env and/or CLI) immediately, preserve all other restrictions, and re-run `terraform plan`. Do not use `0.0.0.0/0`.
+14. **Retained recovery resources.** The post-upload snapshot and recovered disk remain allocated for evidence; the recovered disk is detached. They are outside Terraform state and must be deleted separately only after explicit approval, before `terraform destroy`.
+15. **Costs.** The VM, OS/data disks, static public IP, snapshots, storage account, and retained recovered disk consume Azure for Students credit until cleanup. Estimates are not an invoice.
 
 ## 10. Terraform inputs/outputs quick reference
 
@@ -433,39 +495,43 @@ Outputs in `outputs.tf`: `resource_group_name`, `location`, `vm_name`, `vm_size`
 | CLI operations | `aws ec2 describe-instances`, `aws ebs create-snapshot`, `aws ec2 create-volume`, `aws s3 cp`, `aws s3 presign` | `az vm show`, `az snapshot create`, `az disk create`, `az storage blob upload`, `az storage blob generate-sas` | Both are service-specific command groups using the same authenticated session. Azure CLI can use `--auth-mode login` and `--as-user` for Entra ID data-plane operations; AWS CLI relies on IAM credentials/roles. |
 | Guardrails/cost control | Service Control Policies, budgets, tagging, IAM conditions | Subscription policy (`sys.regionrestriction`), Azure RBAC, tags, resource-group deletion guard, `terraform destroy` | Both support policy-based region restrictions. In this environment we had to obey an Azure Policy allow-list and unregistered providers, which is a practical governance difference from a fresh AWS account. |
 
-## 12. Evidence, report, and 5–8 minute demo video checklist (after approval)
+## 12. Evidence, report, and 5–8 minute demo video checklist (current status)
 
-Final report (4–6 pages) suggested structure:
+Final deliverables present in the repository:
 
-1. **Introduction and architecture** — reuse section 2 diagram; state region/SKU rationale.
-2. **Requirement mapping** — table from section 3 with deployed resource names.
-3. **Implementation and CLI evidence** — Terraform configuration summary plus screenshots of at least three CLI operations across Compute and Storage (section 7.5–7.7).
-4. **Persistence and recovery test** — uploaded file, `/data` mount, post-upload snapshot, recovered disk comparison result.
-5. **Security and RBAC** — NSG rules, storage firewall settings, blob container private access, SAS expiry/permissions, role assignments with scopes.
-6. **AWS vs Azure comparison and cost/limitations** — condensed section 11 table, actual short-demo spend vs estimate, cleanup confirmation.
+- `report/azure-cloud-bonus-report.md` and `.pdf` — technical report covering architecture, requirements, CLI operations, recovery/storage/RBAC evidence, AWS/Azure comparison, costs, limitations, and QA remediation.
+- `report/evidence-index.md` — screenshot inventory, requirement-to-evidence map, sanitized CLI operations record, and QA addendum.
+- `report/submission-checklist.md` — requirement matrix and remaining limitations.
+- `screenshots/` — verified sanitized screenshots (including a direct external-browser check captured 2026-12-18).
+- `PROJECT_STATUS.md` — full completion status, tests/results, problems/fixes, and remaining manual tasks.
+- `demo/DEMO_RUN_SHEET.md` — exact 5–8 minute silent demo run sheet with timestamps, screens, commands, redaction, and recording/validation instructions.
 
-Suggested screenshots: (1) `terraform output` with subscription IDs redacted; (2) CloudVault UI/health + upload/download; (3) NSG rule table; (4) `findmnt /data` and container mount; (5) snapshot created + recovered disk attached/read-only compare; (6) blob upload/list and SAS download result (mask SAS token); (7) storage security settings; (8) RBAC role assignments.
+Report structure (implemented):
 
-Suggested 5–8 minute demo video flow:
+1. **Introduction and architecture** — deployed architecture diagram; region/SKU/OS rationale.
+2. **Requirement mapping** — requirement-to-resource/evidence tables.
+3. **Implementation and CLI evidence** — Terraform configuration summary and screenshots/records for Compute, Network, Storage, and Authorization operations.
+4. **Persistence and recovery test** — uploaded file, `/data` mount, post-upload snapshot, recovered disk comparison, and post-QA disk correction.
+5. **Security and RBAC** — NSG rules, storage firewall settings, blob container privacy, SAS expiry/permissions, role assignments with scopes.
+6. **AWS vs Azure comparison and cost/limitations** — compute, networking/security, block/object storage, IAM, pricing/resource management, deployment/admin, actual short-demo spend vs estimate, and cleanup status.
 
-- **0:00–1:00** — architecture, region/VM choice, Terraform files and no-secret handling.
-- **1:00–2:30** — deployed VM/NSG output, restricted ingress, CloudVault upload/download/health.
-- **2:30–4:00** — `/data` on managed disk, create snapshot, restore disk and read-only verify recovery.
-- **4:00–5:30** — Storage upload/download with Entra ID and short-lived SAS; show permissions/expiry (mask token).
-- **5:30–6:30** — RBAC assignments and least-privilege scope; storage firewall settings.
-- **6:30–7:30** — AWS vs Azure differences, cost estimate, cleanup and lessons learned.
+**Demo video status.** The existing `demo/2026-12-17 21-16-04.mkv` is 166.7 seconds (2:47), below the required 5–8 minute length, so it is **not** being claimed as the final video. Recording a new 5–8 minute silent walkthrough is the only remaining manual deliverable. Follow `demo/DEMO_RUN_SHEET.md` exactly; it replaces the earlier outline:
 
-## 13. Items requiring explicit approval before deployment
+- **0:00–0:35** — title, objective, deployed architecture diagram, region/VM choice.
+- **0:35–1:25** — Terraform source/validation/plan and no-secret/state hygiene.
+- **1:25–2:35** — Azure CLI compute/network verification and NSG restrictions (redact admin IP).
+- **2:35–3:35** — live CloudVault external browser/curl health, upload/download, `/data` on original LUN 10, container health/Gunicorn.
+- **3:35–4:45** — Managed Disk snapshot and read-only recovery evidence; note recovered disk detached/preserved.
+- **4:45–5:45** — private Blob container, Entra ID access/download, redacted short-lived user-delegation SAS evidence.
+- **5:45–6:30** — RBAC least-privilege scopes and VM managed identity.
+- **6:30–7:30** — AWS/Azure comparison, cost/limitations, and conclusion.
 
-1. Registering `Microsoft.Compute`, `Microsoft.Network`, and `Microsoft.Storage` resource providers in the Azure for Students subscription.
-2. Creating billable resources in `denmarkeast` using the current subscription: one `Standard_B1ms` VM, two managed disks, one static public IP, snapshots, one StorageV2 account, and blob storage.
-3. Accepting the cost estimate/uncertainty (especially the unconfirmed Denmark East B1ms price and quota) and using Azure for Students credit.
-4. Confirming `denmarkeast` region and `Standard_B1ms` VM size (or approving an alternative allowed region/SKU if quota requires it).
-5. Providing/approving the SSH public key, the admin workstation `/32` for `ssh_allowed_cidr` and `app_allowed_cidr`, and the subscription selection via environment variables.
-6. Assigning `Storage Blob Data Contributor` to the deploying principal on the storage account and to the VM's system-assigned identity on the blob container only; accepting that the existing subscription Owner assignment remains broader than least privilege.
-7. Disabling Storage account Shared Key access and public blob access, and using selected-network firewall rules (admin IPs + VM public IP + public subnet service endpoint) instead of a private endpoint/VPN; accepting the public-network-enabled-with-deny design.
-8. Allowing VM outbound internet during cloud-init/image build for Docker apt repository and Docker Hub/image pulls.
-9. Creating the Terraform baseline snapshot plus CLI on-demand snapshot and recovered managed disk during the demo (extra snapshot/recovered-disk charges).
-10. Running the destructive cleanup: deleting CLI-created snapshot/recovered disk, running `terraform destroy`, and deleting all CloudVault data.
-11. Accepting the demo security posture: CloudVault has no authentication and is served over HTTP; only the admin `/32` may reach port 8080, and no feature beyond the assignment will be added.
-12. Keeping Terraform state locally (git-ignored) for this single-operator coursework deployment, or approving a separate remote backend design if state sharing is required.
+## 13. Operations requiring explicit approval
+
+1. **Destructive cleanup:** deleting `cloudvault-data-snap-20261217181020` and `cloudvault-data-recovered` (both retained for evidence; recovered disk is unattached), then running `terraform destroy` and confirming resource-group deletion. This deletes all CloudVault data.
+2. **Any resource deletion, detach of the original Managed Disk, disk recreation, or VM resize/region change.** (Detaching the recovered drill disk was performed during QA because it is not the original disk and its shared UUID conflicted with `/data`; the disk itself was preserved.)
+3. **Widening network access** beyond the current administrator `/32` (never `0.0.0.0/0` for SSH/8080 or storage firewall), or changing storage to private-endpoint-only networking (requires DNS/VPN/Bastion and extra cost).
+4. **Paying for extra resources** or changing VM/disk/storage SKUs or replication.
+5. **Changing the application security posture** (adding authentication/TLS/reverse proxy/WAF is out of this assignment's scope).
+6. **External actions:** committing or pushing changes to GitHub, sharing local Terraform state, or uploading the actual demo video/submission to the course portal.
+7. **Rotating the administrator IP** when it changes: an authorized routine maintenance action (update NSG + storage firewall to the new `/32`, preserve all other rules) that was performed on 2026-12-18; repeat only for the genuine new admin IP.

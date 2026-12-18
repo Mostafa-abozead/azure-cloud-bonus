@@ -1,6 +1,8 @@
 # CloudVault
 
-CloudVault is a minimal file-management web application built with Python and Flask. It lets you upload files through a web page, list them, and download them again. Files are stored in `/data`, which is backed by a named Docker volume when run with Docker Compose.
+CloudVault is a minimal file-management web application built with Python and Flask. It lets you upload files through a web page, list them, and download them again. Files are stored in `/data`, which is backed by a named Docker volume when run locally with Docker Compose. On the Azure bonus deployment, `/data` is backed by an attached Azure Managed Disk through the bind mount in `infra/azure/compose.azure.yaml`.
+
+> **Azure bonus deployment (CSE363):** This same application is deployed on Microsoft Azure as an Ubuntu 24.04 Linux VM (`Standard_B1ms`) running the Docker image behind an admin-`/32`-restricted NSG, with a persistent Managed Disk at `/data`, snapshot recovery evidence, a private Blob Storage container accessed via Entra ID/user-delegation SAS, and least-privilege RBAC. See [`infra/azure/README.md`](infra/azure/README.md), [`report/azure-cloud-bonus-report.md`](report/azure-cloud-bonus-report.md), [`report/evidence-index.md`](report/evidence-index.md), [`report/submission-checklist.md`](report/submission-checklist.md), [`demo/DEMO_RUN_SHEET.md`](demo/DEMO_RUN_SHEET.md), and [`PROJECT_STATUS.md`](PROJECT_STATUS.md).
 
 > **Scope:** This is a coursework/demo application. It has **no authentication** and is **not production-grade**. The Docker container runs the app with **Gunicorn** (2 worker processes, 4 threads each), while local development can use Flask's built-in development server. Do not expose it to untrusted networks as-is.
 
@@ -25,7 +27,7 @@ DATA_DIR (default: /data)   <-- Docker named volume "cloudvault_data"
 ```
 
 - **One app, two pinned dependencies:** one Flask application (`app.py`) and two Python packages from `requirements.txt`: `Flask` (web framework) and `Gunicorn` (container WSGI server).
-- **Container runtime vs local development:** the Docker image starts Gunicorn (`app:app`) with 2 worker processes, 4 threads per worker, a 60-second timeout, and access logs written to stdout. Running `python app.py` directly uses Flask's built-in development server, which is intended for local development only.
+- **Container runtime vs local development:** the Docker image starts Gunicorn (`app:app`) with 2 worker processes, 4 threads per worker, a 60-second timeout, `--no-control-socket` (avoids an unwritable control-socket error in the minimal container user's home), and access logs written to stdout. Running `python app.py` directly uses Flask's built-in development server, which is intended for local development only.
 - **Server-rendered UI:** `templates/index.html` is a self-contained page (inline CSS, no JavaScript or external assets).
 - **Flat storage:** every uploaded file lives directly under `DATA_DIR`. Metadata (size, upload time) comes from the filesystem, so no database is needed.
 - **Container:** `Dockerfile` builds a small image on `python:3.12.16-slim` and runs Gunicorn as the unprivileged user `cloudvault` (UID/GID `10001`). `compose.yaml` builds that Dockerfile, publishes port `8080`, mounts the named volume at `/data`, adds a health check, and sets `restart: unless-stopped`.
@@ -36,7 +38,7 @@ DATA_DIR (default: /data)   <-- Docker named volume "cloudvault_data"
   - Verified with Docker `29.10.2` and Docker Compose `v5.8.1`.
 - Optional, only for running without Docker: Python 3.12+ and `pip`.
 
-No Azure account, cloud resources, or credentials are needed.
+No Azure account, cloud resources, or credentials are needed for local runs; the Azure deployment is documented in `infra/azure/README.md`.
 
 ## Configuration
 
@@ -64,7 +66,7 @@ Then open <http://localhost:8080> in a browser. `--wait` returns once the contai
 Inside the container, Gunicorn is the WSGI server; Flask's development server is not used. The container command is:
 
 ```bash
-gunicorn --bind 0.0.0.0:8080 --workers 2 --threads 4 --timeout 60 --access-logfile - app:app
+gunicorn --bind 0.0.0.0:8080 --workers 2 --threads 4 --timeout 60 --no-control-socket --access-logfile - app:app
 ```
 
 Access logs go to the container's stdout, so `docker compose logs -f cloudvault` shows requests.
@@ -87,7 +89,7 @@ DATA_DIR=./data python app.py
 To run locally with Gunicorn instead (same server options as the container, bound to loopback for local use):
 
 ```bash
-DATA_DIR=./data gunicorn --bind 127.0.0.1:8080 --workers 2 --threads 4 --timeout 60 --access-logfile - app:app
+DATA_DIR=./data gunicorn --bind 127.0.0.1:8080 --workers 2 --threads 4 --timeout 60 --no-control-socket --access-logfile - app:app
 ```
 
 ## Uploading and downloading
@@ -169,6 +171,17 @@ docker compose down          # stop and remove the container + network, keep the
 docker compose down -v       # stop and remove everything, including all uploaded files
 ```
 
+## Running the unit tests
+
+The application has a standard-library `unittest` suite in `tests/test_app.py` (no extra test dependency beyond `requirements.txt`):
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+pip install -r requirements.txt
+python -m unittest discover -s tests -v   # 13 tests; expects all OK
+```
+
 ## Running the verification steps
 
 These commands build and start the app, then check health, upload, download integrity, persistence across a container restart, and error handling. They use only a temporary directory on the host and a test file that is removed afterwards.
@@ -235,13 +248,22 @@ docker compose down -v
 ├── app.py              # Flask application (routes, validation, health check)
 ├── templates/
 │   └── index.html      # File list, upload form, and download links
+├── tests/
+│   └── test_app.py     # Unit tests (upload/download, validation, limits, health)
 ├── requirements.txt    # Pinned Python dependencies (Flask, Gunicorn)
 ├── Dockerfile          # Image build (python:3.12.16-slim, Gunicorn, non-root user, health check)
-├── compose.yaml        # Service, port mapping, named volume, health check, restart policy
+├── compose.yaml        # Local Compose: service, port mapping, named volume, health check
+├── infra/azure/        # Terraform, cloud-init, Azure Compose, deployment runbook
+├── report/             # Technical report (MD/PDF), evidence index, submission checklist
+├── screenshots/        # Sanitized Azure/CLI/browser evidence screenshots
+├── demo/               # Demo run sheet and existing partial recording
+├── PROJECT_STATUS.md   # Completion matrix, Azure state, fixes, tests, remaining tasks
 ├── .dockerignore       # Keeps caches, secrets, and local data out of the image
 ├── .gitignore          # Ignores Python caches, virtualenvs, local data, editor files
 └── README.md
 ```
+
+The Azure deployment uses `infra/azure/compose.azure.yaml` instead of the local `compose.yaml` so `/data` is bind-mounted from the attached Azure Managed Disk; see `infra/azure/README.md` for the architecture, Terraform resource list, deployment runbook, and evidence.
 
 ## Security notes and limitations
 
@@ -249,4 +271,4 @@ docker compose down -v
 - **Not production-grade.** The Docker image uses Gunicorn as its WSGI server, but the application still lacks HTTPS, authentication, rate limiting, malware scanning, backups, and other hardening expected of a production service. The Flask development server is only for local development.
 - Path traversal and unsafe filenames are rejected or sanitised, and the container runs as a non-root user. These reduce risk but are not a complete security model.
 - Uploads are stored as ordinary files and served only as downloads with `Content-Disposition: attachment`; never execute or trust uploaded content.
-- Before exposing this on an Azure VM, restrict access with Network Security Group rules to trusted IPs and add authentication/reverse proxy with TLS in front of it. Those steps are out of scope for this project; no Azure resources are created here.
+- **Azure bonus deployment:** NSG rules restrict TCP 22 and TCP 8080 to the administrator's single `/32`, and the storage account disables shared key/anonymous public access with a default-Deny firewall. The app itself still has no authentication or TLS; do not widen the NSG allow-list or upload sensitive data. See `infra/azure/README.md` and `PROJECT_STATUS.md`.
